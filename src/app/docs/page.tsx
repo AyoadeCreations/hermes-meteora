@@ -205,8 +205,8 @@ export default function DocsPage() {
             (Neon) on Vercel, Solana wallet adapter.
           </p>
           <p className={`${P} mt-3`}>
-            <span className={B}>Deployment:</span> creating the market configuration from a connected wallet works on
-            devnet. Pool creation and mainnet launches are still in progress, so treat deployment as experimental.
+            <span className={B}>Deployment:</span> a connected wallet signs two transactions, one for the market
+            configuration and one for the token and pool. Treat deployment as experimental.
             See the roadmap below.
           </p>
 

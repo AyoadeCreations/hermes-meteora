@@ -29,7 +29,10 @@ const OBJECTIVES: MarketObjective[] = [
 
 const QUOTE_MINT_OPTIONS = [
   { value: SOL_MINT,         label: 'SOL (Native)' },
-  { value: USDC_DEVNET_MINT, label: 'USDC (Devnet)' },
+  // This USDC mint exists only on the test network.
+  ...(process.env.NEXT_PUBLIC_SOLANA_NETWORK === 'mainnet-beta'
+    ? []
+    : [{ value: USDC_DEVNET_MINT, label: 'USDC (Devnet)' }]),
 ];
 
 interface FormState {
