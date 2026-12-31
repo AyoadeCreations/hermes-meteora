@@ -161,11 +161,12 @@ export default function DeployPage() {
     const res = await fetch(`/api/markets/${id}/deploy`, {
       method:  'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ deploymentId, status, ...extra }),
+      body: JSON.stringify({ deploymentId, walletAddress: publicKey?.toString(), status, ...extra }),
     });
-    const data = await res.json() as { deployment?: Deployment };
+    const data = await res.json() as { deployment?: Deployment; error?: string };
     if (data.deployment) setDeployment(data.deployment);
-  }, [id]);
+    if (!res.ok) throw new Error(data.error ?? 'Could not update the deployment');
+  }, [id, publicKey]);
 
   async function handleDeploy() {
     if (!design || !publicKey) return;
@@ -207,90 +208,89 @@ export default function DeployPage() {
       depId = dep.id;
       setDeployment(dep);
 
-      // ── Step 2: Fetch fresh blockhash then build transaction ───────────
-      // Blockhash is fetched HERE — before the server signs — so the server
-      // can sign over it. Client must not overwrite recentBlockhash after
-      // deserialization (it's part of the signed message bytes).
-      setStatusMsg('Building Meteora DBC transaction…');
-      await patchDeployment(dep.id, 'preparing');
+      // A config left on-chain by an earlier attempt is reused.
+      if (!dep.configAddress) {
+        // ── Step 2: Fetch fresh blockhash then build transaction ───────────
+        // Blockhash is fetched HERE — before the server signs — so the server
+        // can sign over it. Client must not overwrite recentBlockhash after
+        // deserialization (it's part of the signed message bytes).
+        setStatusMsg('Building Meteora DBC transaction…');
+        await patchDeployment(dep.id, 'preparing');
 
-      const { blockhash, lastValidBlockHeight } =
-        await connection.getLatestBlockhash('confirmed');
+        const { blockhash, lastValidBlockHeight } =
+          await connection.getLatestBlockhash('confirmed');
 
-      const execRes = await fetch(`/api/markets/${id}/deploy/execute`, {
-        method:  'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          deploymentId:    dep.id,
-          walletAddress:   publicKey.toString(),
-          network:         NETWORK,
-          clientBlockhash: blockhash,
-        }),
-      });
+        const execRes = await fetch(`/api/markets/${id}/deploy/execute`, {
+          method:  'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            deploymentId:    dep.id,
+            walletAddress:   publicKey.toString(),
+              clientBlockhash: blockhash,
+          }),
+        });
 
-      const execData = await execRes.json() as {
-        createConfigTxBase64?: string;
-        configAddress?: string;
-        blockhash?: string;
-        lastValidBlockHeight?: number;
-        error?: string;
-      };
+        const execData = await execRes.json() as {
+          createConfigTxBase64?: string;
+          configAddress?: string;
+          blockhash?: string;
+          lastValidBlockHeight?: number;
+          error?: string;
+        };
 
-      if (!execRes.ok || !execData.createConfigTxBase64) {
-        throw new Error(execData.error ?? 'Server failed to build the transaction. Check market parameters.');
+        if (!execRes.ok || !execData.createConfigTxBase64) {
+          throw new Error(execData.error ?? 'Server failed to build the transaction. Check market parameters.');
+        }
+
+        const { createConfigTxBase64, configAddress } = execData;
+
+        // ── Step 3: Deserialize and send ───────────────────────────────────
+        setStatusMsg('Approve the transaction in your wallet…');
+        await patchDeployment(dep.id, 'awaiting_signature');
+
+        const txBytes = Buffer.from(createConfigTxBase64, 'base64');
+        const tx      = Transaction.from(txBytes);
+        // DO NOT set tx.feePayer — server already set it to this wallet's address
+        // before partial-signing with the config keypair.
+        // Reassigning feePayer after deserialization reorders the signers array
+        // and clears the config keypair's partial signature.
+        // DO NOT set tx.recentBlockhash — server already set and signed over it.
+
+        const signature = await sendTransaction(tx, connection, {
+          skipPreflight:       false,  // simulate first so a bad transaction costs no fee
+          preflightCommitment: 'confirmed',
+          maxRetries:          3,
+        });
+
+        track('deployment_transaction_signed', {
+          marketId: safeId(id),
+          network:  NETWORK,
+        });
+
+        setStatusMsg('Transaction submitted — confirming on-chain…');
+        await patchDeployment(dep.id, 'submitted', { signature });
+
+        track('deployment_submitted', {
+          marketId:  safeId(id),
+          network:   NETWORK,
+          durationMs: Date.now() - deployStart,
+        });
+
+        // ── Step 4: Confirm ────────────────────────────────────────────────
+        const confirmResult = await connection.confirmTransaction(
+          { signature, blockhash, lastValidBlockHeight },
+          'confirmed'
+        );
+
+        if (confirmResult.value.err) {
+          const errDetail = JSON.stringify(confirmResult.value.err);
+          throw new Error(`Transaction rejected on-chain: ${errDetail}`);
+        }
       }
+      const configAddress = (await (await fetch(`/api/markets/${id}/deploy`)).json() as { deployment: Deployment })
+        .deployment.configAddress;
 
-      const { createConfigTxBase64, configAddress } = execData;
-
-      // ── Step 3: Deserialize and send ───────────────────────────────────
-      setStatusMsg('Approve the transaction in your wallet…');
-      await patchDeployment(dep.id, 'awaiting_signature');
-
-      const txBytes = Buffer.from(createConfigTxBase64, 'base64');
-      const tx      = Transaction.from(txBytes);
-      // DO NOT set tx.feePayer — server already set it to this wallet's address
-      // before partial-signing with the config keypair.
-      // Reassigning feePayer after deserialization reorders the signers array
-      // and clears the config keypair's partial signature.
-      // DO NOT set tx.recentBlockhash — server already set and signed over it.
-
-      const signature = await sendTransaction(tx, connection, {
-        skipPreflight:       true,   // avoids stale-blockhash simulation errors
-        preflightCommitment: 'confirmed',
-        maxRetries:          3,
-      });
-
-      track('deployment_transaction_signed', {
-        marketId: safeId(id),
-        network:  NETWORK,
-      });
-
-      setStatusMsg('Transaction submitted — confirming on-chain…');
-      await patchDeployment(dep.id, 'submitted', { signature });
-
-      track('deployment_submitted', {
-        marketId:  safeId(id),
-        network:   NETWORK,
-        durationMs: Date.now() - deployStart,
-      });
-
-      // ── Step 4: Confirm ────────────────────────────────────────────────
-      const confirmResult = await connection.confirmTransaction(
-        { signature, blockhash, lastValidBlockHeight },
-        'confirmed'
-      );
-
-      if (confirmResult.value.err) {
-        const errDetail = JSON.stringify(confirmResult.value.err);
-        throw new Error(`Transaction rejected on-chain: ${errDetail}`);
-      }
-
-      // ── Step 5: Config is on-chain. Save it, then create the pool. ─────
-      await patchDeployment(dep.id, 'submitted', {
-        signature,
-        configAddress: configAddress ?? '',
-      });
-
+      // ── Step 5: Config is on-chain. Create the pool. ───────────────────
       setStatusMsg('Config confirmed. Preparing the token and pool…');
       const poolBh = await connection.getLatestBlockhash('confirmed');
       const poolRes = await fetch(`/api/markets/${id}/deploy/pool`, {
@@ -299,8 +299,6 @@ export default function DeployPage() {
         body: JSON.stringify({
           deploymentId:    dep.id,
           walletAddress:   publicKey.toString(),
-          configAddress:   configAddress ?? '',
-          network:         NETWORK,
           clientBlockhash: poolBh.blockhash,
         }),
       });
@@ -326,6 +324,7 @@ export default function DeployPage() {
       });
 
       setStatusMsg('Pool transaction submitted. Confirming on-chain…');
+      await patchDeployment(dep.id, 'submitted', { signature: poolSignature });
       const poolConfirm = await connection.confirmTransaction(
         {
           signature:            poolSignature,
@@ -344,7 +343,7 @@ export default function DeployPage() {
       if (poolData.baseMint) {
         for (let attempt = 0; attempt < 6; attempt++) {
           const lookup = await fetch(
-            `/api/markets/${id}/deploy/pool?baseMint=${encodeURIComponent(poolData.baseMint)}&network=${NETWORK}`,
+            `/api/markets/${id}/deploy/pool?baseMint=${encodeURIComponent(poolData.baseMint)}`,
           );
           if (lookup.ok) {
             const found = await lookup.json() as { poolAddress?: string };
@@ -353,11 +352,7 @@ export default function DeployPage() {
           await new Promise((r) => setTimeout(r, 1500));
         }
       }
-      await patchDeployment(dep.id, 'confirmed', {
-        signature:     poolSignature,
-        configAddress: configAddress ?? '',
-        poolAddress,
-      });
+      await patchDeployment(dep.id, 'confirmed', { signature: poolSignature });
 
       track('deployment_confirmed', {
         marketId:   safeId(id),
@@ -425,7 +420,7 @@ export default function DeployPage() {
   if (loading) return <PageLayout><LoadingState /></PageLayout>;
 
   const alreadyDeployed = deployment?.status === 'confirmed';
-  const isDeploying     = deploying || ['preparing', 'awaiting_signature', 'submitted'].includes(deployment?.status ?? '');
+  const isDeploying     = deploying; // the server decides whether a retry is safe
 
   return (
     <PageLayout

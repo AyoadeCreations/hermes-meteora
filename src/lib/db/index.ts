@@ -154,11 +154,14 @@ export async function getDeploymentOrThrow(id: string): Promise<Deployment> {
   return Promise.resolve((await getSqlite()).getDeploymentOrThrow(id));
 }
 
-export async function resetDeployment(id: string): Promise<void> {
+export async function resetDeployment(
+  id: string,
+  next: { designId: string; walletAddress: string; configAddress: string | null }
+): Promise<void> {
   if (USE_POSTGRES) {
-    return (await getPg()).resetDeployment(id);
+    return (await getPg()).resetDeployment(id, next);
   }
-  return Promise.resolve((await getSqlite()).resetDeployment(id));
+  return Promise.resolve((await getSqlite()).resetDeployment(id, next));
 }
 
 export async function getDeploymentByMarket(marketId: string): Promise<Deployment | null> {

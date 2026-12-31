@@ -261,19 +261,24 @@ export function getDeploymentOrThrow(id: string): Deployment {
  * Clears all transient fields (signature, addresses, error) and resets status to not_started.
  * Used when a user retries after a failed or stuck deployment.
  */
-export function resetDeployment(id: string): void {
+export function resetDeployment(
+  id: string,
+  next: { designId: string; walletAddress: string; configAddress: string | null }
+): void {
   const db  = getDb();
   const now = new Date().toISOString();
   db.prepare(`
     UPDATE deployments SET
       status = 'not_started',
       pool_address = NULL,
-      config_address = NULL,
+      config_address = ?,
+      design_id = ?,
+      wallet_address = ?,
       transaction_signature = NULL,
       error_message = NULL,
       updated_at = ?
     WHERE id = ?
-  `).run(now, id);
+  `).run(next.configAddress, next.designId, next.walletAddress, now, id);
 }
 
 export function getDeploymentByMarket(marketId: string): Deployment | null {

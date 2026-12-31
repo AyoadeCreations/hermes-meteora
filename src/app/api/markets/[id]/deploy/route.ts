@@ -8,7 +8,9 @@ import {
   getDeployment,
   resetDeployment,
 } from '@/lib/db';
+import { getDesign } from '@/lib/db';
 import { WalletAddressSchema } from '@/domain/schemas';
+import { accountExists, canRetry, findPool, isDeploymentAllowed } from '@/services/meteora/chain';
 
 const CreateDeploymentSchema = z.object({
   designId: z.string().min(1),
@@ -42,24 +44,39 @@ export async function POST(
       );
     }
 
+    if (!isDeploymentAllowed()) {
+      return NextResponse.json({ error: 'Mainnet deployment is not enabled.' }, { status: 403 });
+    }
+    const design = await getDesign(parsed.data.designId);
+    if (!design || design.marketBriefId !== id) {
+      return NextResponse.json({ error: 'Design not found for this market' }, { status: 404 });
+    }
+
     const existing = await getDeploymentByMarket(id);
     if (existing) {
       if (existing.status === 'confirmed') {
+        return NextResponse.json({ error: 'This market has already been deployed on-chain.' }, { status: 409 });
+      }
+      const config = existing.configAddress;
+      const hasConfig = !!config && (await accountExists(config));
+      // If an earlier attempt did create the pool, record it instead of minting a second token.
+      const pool = hasConfig ? await findPool(config!, existing.walletAddress) : null;
+      if (pool) {
+        await updateDeploymentStatus(existing.id, 'confirmed', { poolAddress: pool });
+        return NextResponse.json({ error: 'The earlier attempt succeeded. Reload this page.' }, { status: 409 });
+      }
+      if (!canRetry(existing)) {
         return NextResponse.json(
-          { error: 'This market has already been deployed on-chain.' },
+          { error: 'An earlier attempt may still be processing. Try again in a few minutes.' },
           { status: 409 }
         );
       }
-      if (['preparing', 'awaiting_signature', 'submitted'].includes(existing.status)) {
-        return NextResponse.json(
-          { error: 'A deployment is already in progress for this market.' },
-          { status: 409 }
-        );
-      }
-      // 'failed' or 'not_started' — retry path
-      await resetDeployment(existing.id);
-      const reset = await getDeployment(existing.id);
-      return NextResponse.json({ deployment: reset }, { status: 200 });
+      // Reuse a config that is already on-chain so its rent is not paid twice.
+      const resume = hasConfig
+        && existing.designId === parsed.data.designId
+        && existing.walletAddress === parsed.data.walletAddress;
+      await resetDeployment(existing.id, { ...parsed.data, configAddress: resume ? config! : null });
+      return NextResponse.json({ deployment: await getDeployment(existing.id) }, { status: 200 });
     }
 
     const deployment = await createDeployment({
@@ -88,11 +105,10 @@ export async function GET(
 
 const UpdateDeploymentSchema = z.object({
   deploymentId: z.string(),
+  walletAddress: WalletAddressSchema,
   status: z.enum(['preparing', 'awaiting_signature', 'submitted', 'confirmed', 'failed']),
-  poolAddress: z.string().optional(),
-  configAddress: z.string().optional(),
-  signature: z.string().optional(),
-  errorMessage: z.string().optional(),
+  signature: z.string().max(100).optional(),
+  errorMessage: z.string().max(500).optional(),
 });
 
 export async function PATCH(
@@ -100,25 +116,37 @@ export async function PATCH(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    await params; // consume
-    const body: unknown = await req.json();
-    const parsed = UpdateDeploymentSchema.safeParse(body);
+    const { id } = await params;
+    const parsed = UpdateDeploymentSchema.safeParse(await req.json());
     if (!parsed.success) {
-      return NextResponse.json(
-        { error: 'Invalid update parameters' },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: 'Invalid update parameters' }, { status: 400 });
+    }
+    const { deploymentId, walletAddress, status, signature, errorMessage } = parsed.data;
+
+    const current = await getDeployment(deploymentId);
+    if (!current || current.marketId !== id || current.walletAddress !== walletAddress) {
+      return NextResponse.json({ error: 'Deployment not found' }, { status: 404 });
+    }
+    if (current.status === 'confirmed') return NextResponse.json({ deployment: current });
+
+    // Addresses come from the server and the chain, never from the client.
+    let poolAddress: string | undefined;
+    if (status === 'confirmed') {
+      const pool = current.configAddress
+        ? await findPool(current.configAddress, current.walletAddress)
+        : null;
+      if (!pool) {
+        return NextResponse.json({ error: 'No pool found on-chain yet.' }, { status: 409 });
+      }
+      poolAddress = pool;
     }
 
-    await updateDeploymentStatus(parsed.data.deploymentId, parsed.data.status, {
-      poolAddress: parsed.data.poolAddress,
-      configAddress: parsed.data.configAddress,
-      transactionSignature: parsed.data.signature,
-      errorMessage: parsed.data.errorMessage,
+    await updateDeploymentStatus(deploymentId, status, {
+      poolAddress,
+      transactionSignature: signature,
+      errorMessage,
     });
-
-    const updated = await getDeployment(parsed.data.deploymentId);
-    return NextResponse.json({ deployment: updated });
+    return NextResponse.json({ deployment: await getDeployment(deploymentId) });
   } catch (err) {
     return dbErrorResponse(err, 'Failed to update deployment', 'PATCH /api/markets/:id/deploy');
   }

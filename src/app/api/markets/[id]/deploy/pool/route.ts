@@ -15,15 +15,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getDeployment, getMarket } from '@/lib/db';
-import type { SolanaNetwork } from '@/domain/types';
+import { findPool, getNetwork, getRpcUrl, isDeploymentAllowed } from '@/services/meteora/chain';
 
 // Solana and the Meteora SDK are imported dynamically (see /deploy/execute).
 
 const PoolSchema = z.object({
   deploymentId:    z.string().min(1),
   walletAddress:   z.string().min(32),
-  configAddress:   z.string().min(32),
-  network:         z.enum(['devnet', 'mainnet-beta']).default('devnet'),
   clientBlockhash: z.string().optional(),
 });
 
@@ -37,15 +35,19 @@ export async function POST(
     if (!parsed.success) {
       return NextResponse.json({ error: 'Invalid pool parameters', issues: parsed.error.issues }, { status: 400 });
     }
-    const { deploymentId, walletAddress, configAddress, network, clientBlockhash } = parsed.data;
+    const { deploymentId, walletAddress, clientBlockhash } = parsed.data;
+    if (!isDeploymentAllowed()) {
+      return NextResponse.json({ error: 'Mainnet deployment is not enabled.' }, { status: 403 });
+    }
 
     const deployment = await getDeployment(deploymentId);
     if (!deployment) return NextResponse.json({ error: 'Deployment not found' }, { status: 404 });
     if (deployment.marketId !== marketId) {
       return NextResponse.json({ error: 'Deployment does not belong to this market' }, { status: 400 });
     }
-    if (deployment.configAddress && deployment.configAddress !== configAddress) {
-      return NextResponse.json({ error: 'Config address does not match this deployment' }, { status: 400 });
+    const configAddress = deployment.configAddress;
+    if (deployment.walletAddress !== walletAddress || deployment.status === 'confirmed' || !configAddress) {
+      return NextResponse.json({ error: 'This deployment is not ready for a pool.' }, { status: 409 });
     }
 
     const market = await getMarket(marketId);
@@ -54,11 +56,7 @@ export async function POST(
     const { Connection, PublicKey, Keypair } = await import('@solana/web3.js');
     const { DynamicBondingCurveClient, deriveDbcPoolAddress } = await import('@meteora-ag/dynamic-bonding-curve-sdk');
 
-    const rpcUrl =
-      (network as SolanaNetwork) === 'mainnet-beta'
-        ? (process.env.NEXT_PUBLIC_SOLANA_RPC_MAINNET ?? 'https://api.mainnet-beta.solana.com')
-        : (process.env.NEXT_PUBLIC_SOLANA_RPC_DEVNET ?? 'https://api.devnet.solana.com');
-    const connection = new Connection(rpcUrl, 'confirmed');
+    const connection = new Connection(getRpcUrl(), 'confirmed');
 
     const wallet = new PublicKey(walletAddress);
     const config = new PublicKey(configAddress);
@@ -71,6 +69,10 @@ export async function POST(
         { error: 'The config account is not confirmed on-chain yet. Wait a few seconds and retry.' },
         { status: 409 },
       );
+    }
+
+    if (await findPool(configAddress, walletAddress)) {
+      return NextResponse.json({ error: 'A pool already exists for this config.' }, { status: 409 });
     }
 
     const baseMint = Keypair.generate();
@@ -102,7 +104,7 @@ export async function POST(
       baseMint: baseMint.publicKey.toString(),
       blockhash: bh.blockhash,
       lastValidBlockHeight: bh.lastValidBlockHeight,
-      network,
+      network: getNetwork(),
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unexpected error';
@@ -112,7 +114,7 @@ export async function POST(
 }
 
 /**
- * GET /api/markets/:id/deploy/pool?baseMint=...&network=...
+ * GET /api/markets/:id/deploy/pool?baseMint=...
  *
  * Reads the pool that was actually created for a base mint from the chain, so the
  * app saves the real address instead of one it derived. Returns 404 until the
@@ -122,16 +124,11 @@ export async function GET(req: NextRequest) {
   try {
     const url = new URL(req.url);
     const baseMint = url.searchParams.get('baseMint') ?? '';
-    const network = url.searchParams.get('network') === 'mainnet-beta' ? 'mainnet-beta' : 'devnet';
     if (baseMint.length < 32) return NextResponse.json({ error: 'baseMint is required' }, { status: 400 });
 
     const { Connection } = await import('@solana/web3.js');
     const { DynamicBondingCurveClient } = await import('@meteora-ag/dynamic-bonding-curve-sdk');
-    const rpcUrl =
-      network === 'mainnet-beta'
-        ? (process.env.NEXT_PUBLIC_SOLANA_RPC_MAINNET ?? 'https://api.mainnet-beta.solana.com')
-        : (process.env.NEXT_PUBLIC_SOLANA_RPC_DEVNET ?? 'https://api.devnet.solana.com');
-    const client = DynamicBondingCurveClient.create(new Connection(rpcUrl, 'confirmed'), 'confirmed');
+    const client = DynamicBondingCurveClient.create(new Connection(getRpcUrl(), 'confirmed'), 'confirmed');
 
     const found = await client.state.getPoolByBaseMint(baseMint);
     if (!found) return NextResponse.json({ error: 'Pool not found yet' }, { status: 404 });

@@ -315,7 +315,10 @@ export async function getDeploymentOrThrow(id: string): Promise<Deployment> {
   return d;
 }
 
-export async function resetDeployment(id: string): Promise<void> {
+export async function resetDeployment(
+  id: string,
+  next: { designId: string; walletAddress: string; configAddress: string | null }
+): Promise<void> {
   const pool = await db();
   const now = new Date().toISOString();
 
@@ -323,12 +326,14 @@ export async function resetDeployment(id: string): Promise<void> {
     `UPDATE deployments SET
        status                = 'not_started',
        pool_address          = NULL,
-       config_address        = NULL,
+       config_address        = $3,
+       design_id             = $4,
+       wallet_address        = $5,
        transaction_signature = NULL,
        error_message         = NULL,
        updated_at            = $1
      WHERE id = $2`,
-    [now, id]
+    [now, id, next.configAddress, next.designId, next.walletAddress]
   );
 }
 

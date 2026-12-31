@@ -224,9 +224,6 @@ export function PageLayout({ children, breadcrumbs, title, subtitle, actions }: 
 // ── Market step rail ────────────────────────────────────────────────────────
 
 const MARKET_TABS = [
-  { label: 'Objective', href: (id: string) => `/markets/${id}/objective` },
-  { label: 'Plans',     href: (id: string) => `/markets/${id}/plans`     },
-  { label: 'Verify',    href: (id: string) => `/markets/${id}/verify`    },
   { label: 'Design',    href: (id: string) => `/markets/${id}/design`    },
   { label: 'Simulate',  href: (id: string) => `/markets/${id}/simulate`  },
   { label: 'Compare',   href: (id: string) => `/markets/${id}/compare`   },

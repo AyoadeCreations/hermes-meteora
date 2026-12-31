@@ -9,7 +9,8 @@ export async function GET(
 ) {
   try {
     const { id } = await params;
-    const observations = await getObservations(id, 500);
+    // Nothing records real observations yet, so stored rows are not served as live data.
+    const observations = process.env.OBSERVATION_INGEST_TOKEN ? await getObservations(id, 500) : [];
     return NextResponse.json({ observations });
   } catch (err) {
     return dbErrorResponse(err, 'Failed to fetch observations', 'GET /api/markets/:id/observations');
@@ -31,6 +32,10 @@ export async function POST(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
+    const token = process.env.OBSERVATION_INGEST_TOKEN;
+    if (!token || req.headers.get('authorization') !== `Bearer ${token}`) {
+      return NextResponse.json({ error: 'Observation ingest is disabled' }, { status: 403 });
+    }
     const { id } = await params;
     const body = (await req.json()) as unknown;
     const parsed = ObservationSchema.safeParse(body);

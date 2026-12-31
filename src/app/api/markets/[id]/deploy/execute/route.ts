@@ -16,7 +16,8 @@
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { getDeployment, getDesign, getMarket } from '@/lib/db';
+import { getDeployment, getDesign, getMarket, updateDeploymentStatus } from '@/lib/db';
+import { getNetwork, getRpcUrl, isDeploymentAllowed } from '@/services/meteora/chain';
 import type { MarketBrief, MarketDesign, SolanaNetwork } from '@/domain/types';
 import { LIQUIDITY_DISTRIBUTION, resolveQuoteDecimals } from '@/services/meteora/config';
 import { buildDbcCurve } from '@/services/meteora/curve-build';
@@ -28,7 +29,6 @@ import { buildDbcCurve } from '@/services/meteora/curve-build';
 const ExecuteSchema = z.object({
   deploymentId: z.string().min(1),
   walletAddress: z.string().min(32),
-  network: z.enum(['devnet', 'mainnet-beta']).default('devnet'),
   clientBlockhash: z.string().optional(),
 });
 
@@ -47,7 +47,11 @@ export async function POST(
       );
     }
 
-    const { deploymentId, walletAddress, network, clientBlockhash } = parsed.data;
+    const { deploymentId, walletAddress, clientBlockhash } = parsed.data;
+    if (!isDeploymentAllowed()) {
+      return NextResponse.json({ error: 'Mainnet deployment is not enabled.' }, { status: 403 });
+    }
+    const network = getNetwork();
 
     // ── Load records ────────────────────────────────────────────────────
     const deployment = await getDeployment(deploymentId);
@@ -65,6 +69,17 @@ export async function POST(
       return NextResponse.json({ error: 'Design not found' }, { status: 404 });
     }
 
+    if (
+      deployment.marketId !== marketId ||
+      deployment.walletAddress !== walletAddress ||
+      design.marketBriefId !== marketId
+    ) {
+      return NextResponse.json({ error: 'Deployment does not match this market and wallet' }, { status: 403 });
+    }
+    if (deployment.status === 'confirmed' || deployment.configAddress) {
+      return NextResponse.json({ error: 'A config was already built for this attempt.' }, { status: 409 });
+    }
+
     // ── Build transaction ────────────────────────────────────────────────
     // walletAddress validation + all Solana work is inside buildWithSdk
     // so that @solana/web3.js is only loaded via dynamic import at runtime.
@@ -75,6 +90,11 @@ export async function POST(
         walletAddress,
         network: network as SolanaNetwork,
         clientBlockhash,
+      });
+
+      // Recorded by the server before the wallet sees the transaction.
+      await updateDeploymentStatus(deploymentId, 'awaiting_signature', {
+        configAddress: result.configAddress,
       });
 
       return NextResponse.json({
@@ -131,12 +151,7 @@ async function buildWithSdk(params: {
   const wallet = new PublicKey(walletAddress);
 
   const isDemoMode = process.env.NEXT_PUBLIC_DEMO_MODE === 'true';
-  const rpcUrl =
-    network === 'mainnet-beta'
-      ? (process.env.NEXT_PUBLIC_SOLANA_RPC_MAINNET ?? 'https://api.mainnet-beta.solana.com')
-      : (process.env.NEXT_PUBLIC_SOLANA_RPC_DEVNET ?? 'https://api.devnet.solana.com');
-
-  const connection = new Connection(rpcUrl, 'confirmed');
+  const connection = new Connection(getRpcUrl(), 'confirmed');
 
   // ── Demo mode: minimal stub transaction ────────────────────────────────
   if (isDemoMode) {
