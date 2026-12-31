@@ -1,0 +1,830 @@
+From ad25e37401b5e6a581db706b7764d4e2d2b3a6f2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 00:10:51 +0000
+Subject: [PATCH] fix: mainnet safety for the two-step deploy
+
+- Network comes from server config; mainnet needs ENABLE_MAINNET_DEPLOY=true
+- 'confirmed' requires a pool found on-chain for this config and wallet
+- Retry never mints a second token; an existing config is reused
+- Config address is recorded by the server
+- Preflight enabled on the config transaction
+- Park objective/plans/verify; disable unauthenticated observation ingest
+---
+ .env.example                                  |   3 +
+ next.config.js                                |   8 +
+ .../api/markets/[id]/deploy/execute/route.ts  |  33 +++-
+ src/app/api/markets/[id]/deploy/pool/route.ts |  35 ++--
+ src/app/api/markets/[id]/deploy/route.ts      |  86 ++++++----
+ .../api/markets/[id]/observations/route.ts    |   7 +-
+ src/app/markets/[id]/deploy/page.tsx          | 157 +++++++++---------
+ src/components/layout/Navbar.tsx              |   3 -
+ src/lib/db/index.ts                           |   9 +-
+ src/lib/db/markets.ts                         |  11 +-
+ src/lib/db/pg-markets.ts                      |  11 +-
+ src/services/meteora/chain.test.ts            |  35 ++++
+ src/services/meteora/chain.ts                 |  50 ++++++
+ 13 files changed, 297 insertions(+), 151 deletions(-)
+ create mode 100644 src/services/meteora/chain.test.ts
+ create mode 100644 src/services/meteora/chain.ts
+
+diff --git a/.env.example b/.env.example
+index 87c783c..916f20f 100644
+--- a/.env.example
++++ b/.env.example
+@@ -6,6 +6,9 @@ NEXT_PUBLIC_SOLANA_NETWORK=devnet
+ NEXT_PUBLIC_SOLANA_RPC_DEVNET=https://api.devnet.solana.com
+ NEXT_PUBLIC_SOLANA_RPC_MAINNET=https://api.mainnet-beta.solana.com
+ 
++# Mainnet transactions are refused unless this is 'true'
++ENABLE_MAINNET_DEPLOY=false
++
+ # Demo mode — set to 'true' to enable hackathon demo flow (no real on-chain calls)
+ NEXT_PUBLIC_DEMO_MODE=false
+ 
+diff --git a/next.config.js b/next.config.js
+index 0af16a5..9728232 100644
+--- a/next.config.js
++++ b/next.config.js
+@@ -1,6 +1,14 @@
+ /** @type {import('next').NextConfig} */
+ const nextConfig = {
+   reactStrictMode: true,
++  // Parked until the selected plan drives the deployed design.
++  async redirects() {
++    return ['objective', 'plans', 'verify'].map((page) => ({
++      source: `/markets/:id/${page}`,
++      destination: '/markets/:id/design',
++      permanent: false,
++    }));
++  },
+   // Externalize heavy Node-only packages so the server bundle
+   // doesn't re-compile them on every request in dev.
+   serverExternalPackages: [
+diff --git a/src/app/api/markets/[id]/deploy/execute/route.ts b/src/app/api/markets/[id]/deploy/execute/route.ts
+index d18576c..5edeb6f 100644
+--- a/src/app/api/markets/[id]/deploy/execute/route.ts
++++ b/src/app/api/markets/[id]/deploy/execute/route.ts
+@@ -16,7 +16,8 @@
+  */
+ import { NextRequest, NextResponse } from 'next/server';
+ import { z } from 'zod';
+-import { getDeployment, getDesign, getMarket } from '@/lib/db';
++import { getDeployment, getDesign, getMarket, updateDeploymentStatus } from '@/lib/db';
++import { getNetwork, getRpcUrl, isDeploymentAllowed } from '@/services/meteora/chain';
+ import type { MarketBrief, MarketDesign, SolanaNetwork } from '@/domain/types';
+ import { LIQUIDITY_DISTRIBUTION, resolveQuoteDecimals } from '@/services/meteora/config';
+ import { buildDbcCurve } from '@/services/meteora/curve-build';
+@@ -28,7 +29,6 @@ import { buildDbcCurve } from '@/services/meteora/curve-build';
+ const ExecuteSchema = z.object({
+   deploymentId: z.string().min(1),
+   walletAddress: z.string().min(32),
+-  network: z.enum(['devnet', 'mainnet-beta']).default('devnet'),
+   clientBlockhash: z.string().optional(),
+ });
+ 
+@@ -47,7 +47,11 @@ export async function POST(
+       );
+     }
+ 
+-    const { deploymentId, walletAddress, network, clientBlockhash } = parsed.data;
++    const { deploymentId, walletAddress, clientBlockhash } = parsed.data;
++    if (!isDeploymentAllowed()) {
++      return NextResponse.json({ error: 'Mainnet deployment is not enabled.' }, { status: 403 });
++    }
++    const network = getNetwork();
+ 
+     // ── Load records ────────────────────────────────────────────────────
+     const deployment = await getDeployment(deploymentId);
+@@ -65,6 +69,17 @@ export async function POST(
+       return NextResponse.json({ error: 'Design not found' }, { status: 404 });
+     }
+ 
++    if (
++      deployment.marketId !== marketId ||
++      deployment.walletAddress !== walletAddress ||
++      design.marketBriefId !== marketId
++    ) {
++      return NextResponse.json({ error: 'Deployment does not match this market and wallet' }, { status: 403 });
++    }
++    if (deployment.status === 'confirmed' || deployment.configAddress) {
++      return NextResponse.json({ error: 'A config was already built for this attempt.' }, { status: 409 });
++    }
++
+     // ── Build transaction ────────────────────────────────────────────────
+     // walletAddress validation + all Solana work is inside buildWithSdk
+     // so that @solana/web3.js is only loaded via dynamic import at runtime.
+@@ -77,6 +92,11 @@ export async function POST(
+         clientBlockhash,
+       });
+ 
++      // Recorded by the server before the wallet sees the transaction.
++      await updateDeploymentStatus(deploymentId, 'awaiting_signature', {
++        configAddress: result.configAddress,
++      });
++
+       return NextResponse.json({
+         createConfigTxBase64: result.createConfigTxBase64,
+         configAddress: result.configAddress,
+@@ -131,12 +151,7 @@ async function buildWithSdk(params: {
+   const wallet = new PublicKey(walletAddress);
+ 
+   const isDemoMode = process.env.NEXT_PUBLIC_DEMO_MODE === 'true';
+-  const rpcUrl =
+-    network === 'mainnet-beta'
+-      ? (process.env.NEXT_PUBLIC_SOLANA_RPC_MAINNET ?? 'https://api.mainnet-beta.solana.com')
+-      : (process.env.NEXT_PUBLIC_SOLANA_RPC_DEVNET ?? 'https://api.devnet.solana.com');
+-
+-  const connection = new Connection(rpcUrl, 'confirmed');
++  const connection = new Connection(getRpcUrl(), 'confirmed');
+ 
+   // ── Demo mode: minimal stub transaction ────────────────────────────────
+   if (isDemoMode) {
+diff --git a/src/app/api/markets/[id]/deploy/pool/route.ts b/src/app/api/markets/[id]/deploy/pool/route.ts
+index 378dc68..2a9db22 100644
+--- a/src/app/api/markets/[id]/deploy/pool/route.ts
++++ b/src/app/api/markets/[id]/deploy/pool/route.ts
+@@ -15,15 +15,13 @@
+ import { NextRequest, NextResponse } from 'next/server';
+ import { z } from 'zod';
+ import { getDeployment, getMarket } from '@/lib/db';
+-import type { SolanaNetwork } from '@/domain/types';
++import { findPool, getNetwork, getRpcUrl, isDeploymentAllowed } from '@/services/meteora/chain';
+ 
+ // Solana and the Meteora SDK are imported dynamically (see /deploy/execute).
+ 
+ const PoolSchema = z.object({
+   deploymentId:    z.string().min(1),
+   walletAddress:   z.string().min(32),
+-  configAddress:   z.string().min(32),
+-  network:         z.enum(['devnet', 'mainnet-beta']).default('devnet'),
+   clientBlockhash: z.string().optional(),
+ });
+ 
+@@ -37,15 +35,19 @@ export async function POST(
+     if (!parsed.success) {
+       return NextResponse.json({ error: 'Invalid pool parameters', issues: parsed.error.issues }, { status: 400 });
+     }
+-    const { deploymentId, walletAddress, configAddress, network, clientBlockhash } = parsed.data;
++    const { deploymentId, walletAddress, clientBlockhash } = parsed.data;
++    if (!isDeploymentAllowed()) {
++      return NextResponse.json({ error: 'Mainnet deployment is not enabled.' }, { status: 403 });
++    }
+ 
+     const deployment = await getDeployment(deploymentId);
+     if (!deployment) return NextResponse.json({ error: 'Deployment not found' }, { status: 404 });
+     if (deployment.marketId !== marketId) {
+       return NextResponse.json({ error: 'Deployment does not belong to this market' }, { status: 400 });
+     }
+-    if (deployment.configAddress && deployment.configAddress !== configAddress) {
+-      return NextResponse.json({ error: 'Config address does not match this deployment' }, { status: 400 });
++    const configAddress = deployment.configAddress;
++    if (deployment.walletAddress !== walletAddress || deployment.status === 'confirmed' || !configAddress) {
++      return NextResponse.json({ error: 'This deployment is not ready for a pool.' }, { status: 409 });
+     }
+ 
+     const market = await getMarket(marketId);
+@@ -54,11 +56,7 @@ export async function POST(
+     const { Connection, PublicKey, Keypair } = await import('@solana/web3.js');
+     const { DynamicBondingCurveClient, deriveDbcPoolAddress } = await import('@meteora-ag/dynamic-bonding-curve-sdk');
+ 
+-    const rpcUrl =
+-      (network as SolanaNetwork) === 'mainnet-beta'
+-        ? (process.env.NEXT_PUBLIC_SOLANA_RPC_MAINNET ?? 'https://api.mainnet-beta.solana.com')
+-        : (process.env.NEXT_PUBLIC_SOLANA_RPC_DEVNET ?? 'https://api.devnet.solana.com');
+-    const connection = new Connection(rpcUrl, 'confirmed');
++    const connection = new Connection(getRpcUrl(), 'confirmed');
+ 
+     const wallet = new PublicKey(walletAddress);
+     const config = new PublicKey(configAddress);
+@@ -73,6 +71,10 @@ export async function POST(
+       );
+     }
+ 
++    if (await findPool(configAddress, walletAddress)) {
++      return NextResponse.json({ error: 'A pool already exists for this config.' }, { status: 409 });
++    }
++
+     const baseMint = Keypair.generate();
+     const client = DynamicBondingCurveClient.create(connection, 'confirmed');
+ 
+@@ -102,7 +104,7 @@ export async function POST(
+       baseMint: baseMint.publicKey.toString(),
+       blockhash: bh.blockhash,
+       lastValidBlockHeight: bh.lastValidBlockHeight,
+-      network,
++      network: getNetwork(),
+     });
+   } catch (err) {
+     const message = err instanceof Error ? err.message : 'Unexpected error';
+@@ -112,7 +114,7 @@ export async function POST(
+ }
+ 
+ /**
+- * GET /api/markets/:id/deploy/pool?baseMint=...&network=...
++ * GET /api/markets/:id/deploy/pool?baseMint=...
+  *
+  * Reads the pool that was actually created for a base mint from the chain, so the
+  * app saves the real address instead of one it derived. Returns 404 until the
+@@ -122,16 +124,11 @@ export async function GET(req: NextRequest) {
+   try {
+     const url = new URL(req.url);
+     const baseMint = url.searchParams.get('baseMint') ?? '';
+-    const network = url.searchParams.get('network') === 'mainnet-beta' ? 'mainnet-beta' : 'devnet';
+     if (baseMint.length < 32) return NextResponse.json({ error: 'baseMint is required' }, { status: 400 });
+ 
+     const { Connection } = await import('@solana/web3.js');
+     const { DynamicBondingCurveClient } = await import('@meteora-ag/dynamic-bonding-curve-sdk');
+-    const rpcUrl =
+-      network === 'mainnet-beta'
+-        ? (process.env.NEXT_PUBLIC_SOLANA_RPC_MAINNET ?? 'https://api.mainnet-beta.solana.com')
+-        : (process.env.NEXT_PUBLIC_SOLANA_RPC_DEVNET ?? 'https://api.devnet.solana.com');
+-    const client = DynamicBondingCurveClient.create(new Connection(rpcUrl, 'confirmed'), 'confirmed');
++    const client = DynamicBondingCurveClient.create(new Connection(getRpcUrl(), 'confirmed'), 'confirmed');
+ 
+     const found = await client.state.getPoolByBaseMint(baseMint);
+     if (!found) return NextResponse.json({ error: 'Pool not found yet' }, { status: 404 });
+diff --git a/src/app/api/markets/[id]/deploy/route.ts b/src/app/api/markets/[id]/deploy/route.ts
+index b932754..e4b88d9 100644
+--- a/src/app/api/markets/[id]/deploy/route.ts
++++ b/src/app/api/markets/[id]/deploy/route.ts
+@@ -8,7 +8,9 @@ import {
+   getDeployment,
+   resetDeployment,
+ } from '@/lib/db';
++import { getDesign } from '@/lib/db';
+ import { WalletAddressSchema } from '@/domain/schemas';
++import { accountExists, canRetry, findPool, isDeploymentAllowed } from '@/services/meteora/chain';
+ 
+ const CreateDeploymentSchema = z.object({
+   designId: z.string().min(1),
+@@ -42,24 +44,39 @@ export async function POST(
+       );
+     }
+ 
++    if (!isDeploymentAllowed()) {
++      return NextResponse.json({ error: 'Mainnet deployment is not enabled.' }, { status: 403 });
++    }
++    const design = await getDesign(parsed.data.designId);
++    if (!design || design.marketBriefId !== id) {
++      return NextResponse.json({ error: 'Design not found for this market' }, { status: 404 });
++    }
++
+     const existing = await getDeploymentByMarket(id);
+     if (existing) {
+       if (existing.status === 'confirmed') {
+-        return NextResponse.json(
+-          { error: 'This market has already been deployed on-chain.' },
+-          { status: 409 }
+-        );
++        return NextResponse.json({ error: 'This market has already been deployed on-chain.' }, { status: 409 });
++      }
++      const config = existing.configAddress;
++      const hasConfig = !!config && (await accountExists(config));
++      // If an earlier attempt did create the pool, record it instead of minting a second token.
++      const pool = hasConfig ? await findPool(config!, existing.walletAddress) : null;
++      if (pool) {
++        await updateDeploymentStatus(existing.id, 'confirmed', { poolAddress: pool });
++        return NextResponse.json({ error: 'The earlier attempt succeeded. Reload this page.' }, { status: 409 });
+       }
+-      if (['preparing', 'awaiting_signature', 'submitted'].includes(existing.status)) {
++      if (!canRetry(existing)) {
+         return NextResponse.json(
+-          { error: 'A deployment is already in progress for this market.' },
++          { error: 'An earlier attempt may still be processing. Try again in a few minutes.' },
+           { status: 409 }
+         );
+       }
+-      // 'failed' or 'not_started' — retry path
+-      await resetDeployment(existing.id);
+-      const reset = await getDeployment(existing.id);
+-      return NextResponse.json({ deployment: reset }, { status: 200 });
++      // Reuse a config that is already on-chain so its rent is not paid twice.
++      const resume = hasConfig
++        && existing.designId === parsed.data.designId
++        && existing.walletAddress === parsed.data.walletAddress;
++      await resetDeployment(existing.id, { ...parsed.data, configAddress: resume ? config! : null });
++      return NextResponse.json({ deployment: await getDeployment(existing.id) }, { status: 200 });
+     }
+ 
+     const deployment = await createDeployment({
+@@ -88,11 +105,10 @@ export async function GET(
+ 
+ const UpdateDeploymentSchema = z.object({
+   deploymentId: z.string(),
++  walletAddress: WalletAddressSchema,
+   status: z.enum(['preparing', 'awaiting_signature', 'submitted', 'confirmed', 'failed']),
+-  poolAddress: z.string().optional(),
+-  configAddress: z.string().optional(),
+-  signature: z.string().optional(),
+-  errorMessage: z.string().optional(),
++  signature: z.string().max(100).optional(),
++  errorMessage: z.string().max(500).optional(),
+ });
+ 
+ export async function PATCH(
+@@ -100,25 +116,37 @@ export async function PATCH(
+   { params }: { params: Promise<{ id: string }> }
+ ) {
+   try {
+-    await params; // consume
+-    const body: unknown = await req.json();
+-    const parsed = UpdateDeploymentSchema.safeParse(body);
++    const { id } = await params;
++    const parsed = UpdateDeploymentSchema.safeParse(await req.json());
+     if (!parsed.success) {
+-      return NextResponse.json(
+-        { error: 'Invalid update parameters' },
+-        { status: 400 }
+-      );
++      return NextResponse.json({ error: 'Invalid update parameters' }, { status: 400 });
+     }
++    const { deploymentId, walletAddress, status, signature, errorMessage } = parsed.data;
+ 
+-    await updateDeploymentStatus(parsed.data.deploymentId, parsed.data.status, {
+-      poolAddress: parsed.data.poolAddress,
+-      configAddress: parsed.data.configAddress,
+-      transactionSignature: parsed.data.signature,
+-      errorMessage: parsed.data.errorMessage,
+-    });
++    const current = await getDeployment(deploymentId);
++    if (!current || current.marketId !== id || current.walletAddress !== walletAddress) {
++      return NextResponse.json({ error: 'Deployment not found' }, { status: 404 });
++    }
++    if (current.status === 'confirmed') return NextResponse.json({ deployment: current });
+ 
+-    const updated = await getDeployment(parsed.data.deploymentId);
+-    return NextResponse.json({ deployment: updated });
++    // Addresses come from the server and the chain, never from the client.
++    let poolAddress: string | undefined;
++    if (status === 'confirmed') {
++      const pool = current.configAddress
++        ? await findPool(current.configAddress, current.walletAddress)
++        : null;
++      if (!pool) {
++        return NextResponse.json({ error: 'No pool found on-chain yet.' }, { status: 409 });
++      }
++      poolAddress = pool;
++    }
++
++    await updateDeploymentStatus(deploymentId, status, {
++      poolAddress,
++      transactionSignature: signature,
++      errorMessage,
++    });
++    return NextResponse.json({ deployment: await getDeployment(deploymentId) });
+   } catch (err) {
+     return dbErrorResponse(err, 'Failed to update deployment', 'PATCH /api/markets/:id/deploy');
+   }
+diff --git a/src/app/api/markets/[id]/observations/route.ts b/src/app/api/markets/[id]/observations/route.ts
+index 38333af..3eaf73c 100644
+--- a/src/app/api/markets/[id]/observations/route.ts
++++ b/src/app/api/markets/[id]/observations/route.ts
+@@ -9,7 +9,8 @@ export async function GET(
+ ) {
+   try {
+     const { id } = await params;
+-    const observations = await getObservations(id, 500);
++    // Nothing records real observations yet, so stored rows are not served as live data.
++    const observations = process.env.OBSERVATION_INGEST_TOKEN ? await getObservations(id, 500) : [];
+     return NextResponse.json({ observations });
+   } catch (err) {
+     return dbErrorResponse(err, 'Failed to fetch observations', 'GET /api/markets/:id/observations');
+@@ -31,6 +32,10 @@ export async function POST(
+   { params }: { params: Promise<{ id: string }> }
+ ) {
+   try {
++    const token = process.env.OBSERVATION_INGEST_TOKEN;
++    if (!token || req.headers.get('authorization') !== `Bearer ${token}`) {
++      return NextResponse.json({ error: 'Observation ingest is disabled' }, { status: 403 });
++    }
+     const { id } = await params;
+     const body = (await req.json()) as unknown;
+     const parsed = ObservationSchema.safeParse(body);
+diff --git a/src/app/markets/[id]/deploy/page.tsx b/src/app/markets/[id]/deploy/page.tsx
+index ef82bc9..2f4aa40 100644
+--- a/src/app/markets/[id]/deploy/page.tsx
++++ b/src/app/markets/[id]/deploy/page.tsx
+@@ -161,11 +161,12 @@ export default function DeployPage() {
+     const res = await fetch(`/api/markets/${id}/deploy`, {
+       method:  'PATCH',
+       headers: { 'Content-Type': 'application/json' },
+-      body: JSON.stringify({ deploymentId, status, ...extra }),
++      body: JSON.stringify({ deploymentId, walletAddress: publicKey?.toString(), status, ...extra }),
+     });
+-    const data = await res.json() as { deployment?: Deployment };
++    const data = await res.json() as { deployment?: Deployment; error?: string };
+     if (data.deployment) setDeployment(data.deployment);
+-  }, [id]);
++    if (!res.ok) throw new Error(data.error ?? 'Could not update the deployment');
++  }, [id, publicKey]);
+ 
+   async function handleDeploy() {
+     if (!design || !publicKey) return;
+@@ -207,90 +208,89 @@ export default function DeployPage() {
+       depId = dep.id;
+       setDeployment(dep);
+ 
+-      // ── Step 2: Fetch fresh blockhash then build transaction ───────────
+-      // Blockhash is fetched HERE — before the server signs — so the server
+-      // can sign over it. Client must not overwrite recentBlockhash after
+-      // deserialization (it's part of the signed message bytes).
+-      setStatusMsg('Building Meteora DBC transaction…');
+-      await patchDeployment(dep.id, 'preparing');
++      // A config left on-chain by an earlier attempt is reused.
++      if (!dep.configAddress) {
++        // ── Step 2: Fetch fresh blockhash then build transaction ───────────
++        // Blockhash is fetched HERE — before the server signs — so the server
++        // can sign over it. Client must not overwrite recentBlockhash after
++        // deserialization (it's part of the signed message bytes).
++        setStatusMsg('Building Meteora DBC transaction…');
++        await patchDeployment(dep.id, 'preparing');
+ 
+-      const { blockhash, lastValidBlockHeight } =
+-        await connection.getLatestBlockhash('confirmed');
++        const { blockhash, lastValidBlockHeight } =
++          await connection.getLatestBlockhash('confirmed');
+ 
+-      const execRes = await fetch(`/api/markets/${id}/deploy/execute`, {
+-        method:  'POST',
+-        headers: { 'Content-Type': 'application/json' },
+-        body: JSON.stringify({
+-          deploymentId:    dep.id,
+-          walletAddress:   publicKey.toString(),
+-          network:         NETWORK,
+-          clientBlockhash: blockhash,
+-        }),
+-      });
++        const execRes = await fetch(`/api/markets/${id}/deploy/execute`, {
++          method:  'POST',
++          headers: { 'Content-Type': 'application/json' },
++          body: JSON.stringify({
++            deploymentId:    dep.id,
++            walletAddress:   publicKey.toString(),
++              clientBlockhash: blockhash,
++          }),
++        });
+ 
+-      const execData = await execRes.json() as {
+-        createConfigTxBase64?: string;
+-        configAddress?: string;
+-        blockhash?: string;
+-        lastValidBlockHeight?: number;
+-        error?: string;
+-      };
++        const execData = await execRes.json() as {
++          createConfigTxBase64?: string;
++          configAddress?: string;
++          blockhash?: string;
++          lastValidBlockHeight?: number;
++          error?: string;
++        };
+ 
+-      if (!execRes.ok || !execData.createConfigTxBase64) {
+-        throw new Error(execData.error ?? 'Server failed to build the transaction. Check market parameters.');
+-      }
++        if (!execRes.ok || !execData.createConfigTxBase64) {
++          throw new Error(execData.error ?? 'Server failed to build the transaction. Check market parameters.');
++        }
+ 
+-      const { createConfigTxBase64, configAddress } = execData;
++        const { createConfigTxBase64, configAddress } = execData;
+ 
+-      // ── Step 3: Deserialize and send ───────────────────────────────────
+-      setStatusMsg('Approve the transaction in your wallet…');
+-      await patchDeployment(dep.id, 'awaiting_signature');
++        // ── Step 3: Deserialize and send ───────────────────────────────────
++        setStatusMsg('Approve the transaction in your wallet…');
++        await patchDeployment(dep.id, 'awaiting_signature');
+ 
+-      const txBytes = Buffer.from(createConfigTxBase64, 'base64');
+-      const tx      = Transaction.from(txBytes);
+-      // DO NOT set tx.feePayer — server already set it to this wallet's address
+-      // before partial-signing with the config keypair.
+-      // Reassigning feePayer after deserialization reorders the signers array
+-      // and clears the config keypair's partial signature.
+-      // DO NOT set tx.recentBlockhash — server already set and signed over it.
++        const txBytes = Buffer.from(createConfigTxBase64, 'base64');
++        const tx      = Transaction.from(txBytes);
++        // DO NOT set tx.feePayer — server already set it to this wallet's address
++        // before partial-signing with the config keypair.
++        // Reassigning feePayer after deserialization reorders the signers array
++        // and clears the config keypair's partial signature.
++        // DO NOT set tx.recentBlockhash — server already set and signed over it.
+ 
+-      const signature = await sendTransaction(tx, connection, {
+-        skipPreflight:       true,   // avoids stale-blockhash simulation errors
+-        preflightCommitment: 'confirmed',
+-        maxRetries:          3,
+-      });
++        const signature = await sendTransaction(tx, connection, {
++          skipPreflight:       false,  // simulate first so a bad transaction costs no fee
++          preflightCommitment: 'confirmed',
++          maxRetries:          3,
++        });
+ 
+-      track('deployment_transaction_signed', {
+-        marketId: safeId(id),
+-        network:  NETWORK,
+-      });
++        track('deployment_transaction_signed', {
++          marketId: safeId(id),
++          network:  NETWORK,
++        });
+ 
+-      setStatusMsg('Transaction submitted — confirming on-chain…');
+-      await patchDeployment(dep.id, 'submitted', { signature });
++        setStatusMsg('Transaction submitted — confirming on-chain…');
++        await patchDeployment(dep.id, 'submitted', { signature });
+ 
+-      track('deployment_submitted', {
+-        marketId:  safeId(id),
+-        network:   NETWORK,
+-        durationMs: Date.now() - deployStart,
+-      });
++        track('deployment_submitted', {
++          marketId:  safeId(id),
++          network:   NETWORK,
++          durationMs: Date.now() - deployStart,
++        });
+ 
+-      // ── Step 4: Confirm ────────────────────────────────────────────────
+-      const confirmResult = await connection.confirmTransaction(
+-        { signature, blockhash, lastValidBlockHeight },
+-        'confirmed'
+-      );
++        // ── Step 4: Confirm ────────────────────────────────────────────────
++        const confirmResult = await connection.confirmTransaction(
++          { signature, blockhash, lastValidBlockHeight },
++          'confirmed'
++        );
+ 
+-      if (confirmResult.value.err) {
+-        const errDetail = JSON.stringify(confirmResult.value.err);
+-        throw new Error(`Transaction rejected on-chain: ${errDetail}`);
++        if (confirmResult.value.err) {
++          const errDetail = JSON.stringify(confirmResult.value.err);
++          throw new Error(`Transaction rejected on-chain: ${errDetail}`);
++        }
+       }
++      const configAddress = (await (await fetch(`/api/markets/${id}/deploy`)).json() as { deployment: Deployment })
++        .deployment.configAddress;
+ 
+-      // ── Step 5: Config is on-chain. Save it, then create the pool. ─────
+-      await patchDeployment(dep.id, 'submitted', {
+-        signature,
+-        configAddress: configAddress ?? '',
+-      });
+-
++      // ── Step 5: Config is on-chain. Create the pool. ───────────────────
+       setStatusMsg('Config confirmed. Preparing the token and pool…');
+       const poolBh = await connection.getLatestBlockhash('confirmed');
+       const poolRes = await fetch(`/api/markets/${id}/deploy/pool`, {
+@@ -299,8 +299,6 @@ export default function DeployPage() {
+         body: JSON.stringify({
+           deploymentId:    dep.id,
+           walletAddress:   publicKey.toString(),
+-          configAddress:   configAddress ?? '',
+-          network:         NETWORK,
+           clientBlockhash: poolBh.blockhash,
+         }),
+       });
+@@ -326,6 +324,7 @@ export default function DeployPage() {
+       });
+ 
+       setStatusMsg('Pool transaction submitted. Confirming on-chain…');
++      await patchDeployment(dep.id, 'submitted', { signature: poolSignature });
+       const poolConfirm = await connection.confirmTransaction(
+         {
+           signature:            poolSignature,
+@@ -344,7 +343,7 @@ export default function DeployPage() {
+       if (poolData.baseMint) {
+         for (let attempt = 0; attempt < 6; attempt++) {
+           const lookup = await fetch(
+-            `/api/markets/${id}/deploy/pool?baseMint=${encodeURIComponent(poolData.baseMint)}&network=${NETWORK}`,
++            `/api/markets/${id}/deploy/pool?baseMint=${encodeURIComponent(poolData.baseMint)}`,
+           );
+           if (lookup.ok) {
+             const found = await lookup.json() as { poolAddress?: string };
+@@ -353,11 +352,7 @@ export default function DeployPage() {
+           await new Promise((r) => setTimeout(r, 1500));
+         }
+       }
+-      await patchDeployment(dep.id, 'confirmed', {
+-        signature:     poolSignature,
+-        configAddress: configAddress ?? '',
+-        poolAddress,
+-      });
++      await patchDeployment(dep.id, 'confirmed', { signature: poolSignature });
+ 
+       track('deployment_confirmed', {
+         marketId:   safeId(id),
+@@ -425,7 +420,7 @@ export default function DeployPage() {
+   if (loading) return <PageLayout><LoadingState /></PageLayout>;
+ 
+   const alreadyDeployed = deployment?.status === 'confirmed';
+-  const isDeploying     = deploying || ['preparing', 'awaiting_signature', 'submitted'].includes(deployment?.status ?? '');
++  const isDeploying     = deploying; // the server decides whether a retry is safe
+ 
+   return (
+     <PageLayout
+diff --git a/src/components/layout/Navbar.tsx b/src/components/layout/Navbar.tsx
+index b0ac03e..99dde49 100644
+--- a/src/components/layout/Navbar.tsx
++++ b/src/components/layout/Navbar.tsx
+@@ -224,9 +224,6 @@ export function PageLayout({ children, breadcrumbs, title, subtitle, actions }:
+ // ── Market step rail ────────────────────────────────────────────────────────
+ 
+ const MARKET_TABS = [
+-  { label: 'Objective', href: (id: string) => `/markets/${id}/objective` },
+-  { label: 'Plans',     href: (id: string) => `/markets/${id}/plans`     },
+-  { label: 'Verify',    href: (id: string) => `/markets/${id}/verify`    },
+   { label: 'Design',    href: (id: string) => `/markets/${id}/design`    },
+   { label: 'Simulate',  href: (id: string) => `/markets/${id}/simulate`  },
+   { label: 'Compare',   href: (id: string) => `/markets/${id}/compare`   },
+diff --git a/src/lib/db/index.ts b/src/lib/db/index.ts
+index cd7850f..4af2357 100644
+--- a/src/lib/db/index.ts
++++ b/src/lib/db/index.ts
+@@ -154,11 +154,14 @@ export async function getDeploymentOrThrow(id: string): Promise<Deployment> {
+   return Promise.resolve((await getSqlite()).getDeploymentOrThrow(id));
+ }
+ 
+-export async function resetDeployment(id: string): Promise<void> {
++export async function resetDeployment(
++  id: string,
++  next: { designId: string; walletAddress: string; configAddress: string | null }
++): Promise<void> {
+   if (USE_POSTGRES) {
+-    return (await getPg()).resetDeployment(id);
++    return (await getPg()).resetDeployment(id, next);
+   }
+-  return Promise.resolve((await getSqlite()).resetDeployment(id));
++  return Promise.resolve((await getSqlite()).resetDeployment(id, next));
+ }
+ 
+ export async function getDeploymentByMarket(marketId: string): Promise<Deployment | null> {
+diff --git a/src/lib/db/markets.ts b/src/lib/db/markets.ts
+index 8c674ee..8001832 100644
+--- a/src/lib/db/markets.ts
++++ b/src/lib/db/markets.ts
+@@ -261,19 +261,24 @@ export function getDeploymentOrThrow(id: string): Deployment {
+  * Clears all transient fields (signature, addresses, error) and resets status to not_started.
+  * Used when a user retries after a failed or stuck deployment.
+  */
+-export function resetDeployment(id: string): void {
++export function resetDeployment(
++  id: string,
++  next: { designId: string; walletAddress: string; configAddress: string | null }
++): void {
+   const db  = getDb();
+   const now = new Date().toISOString();
+   db.prepare(`
+     UPDATE deployments SET
+       status = 'not_started',
+       pool_address = NULL,
+-      config_address = NULL,
++      config_address = ?,
++      design_id = ?,
++      wallet_address = ?,
+       transaction_signature = NULL,
+       error_message = NULL,
+       updated_at = ?
+     WHERE id = ?
+-  `).run(now, id);
++  `).run(next.configAddress, next.designId, next.walletAddress, now, id);
+ }
+ 
+ export function getDeploymentByMarket(marketId: string): Deployment | null {
+diff --git a/src/lib/db/pg-markets.ts b/src/lib/db/pg-markets.ts
+index 2be13de..0af4fd6 100644
+--- a/src/lib/db/pg-markets.ts
++++ b/src/lib/db/pg-markets.ts
+@@ -315,7 +315,10 @@ export async function getDeploymentOrThrow(id: string): Promise<Deployment> {
+   return d;
+ }
+ 
+-export async function resetDeployment(id: string): Promise<void> {
++export async function resetDeployment(
++  id: string,
++  next: { designId: string; walletAddress: string; configAddress: string | null }
++): Promise<void> {
+   const pool = await db();
+   const now = new Date().toISOString();
+ 
+@@ -323,12 +326,14 @@ export async function resetDeployment(id: string): Promise<void> {
+     `UPDATE deployments SET
+        status                = 'not_started',
+        pool_address          = NULL,
+-       config_address        = NULL,
++       config_address        = $3,
++       design_id             = $4,
++       wallet_address        = $5,
+        transaction_signature = NULL,
+        error_message         = NULL,
+        updated_at            = $1
+      WHERE id = $2`,
+-    [now, id]
++    [now, id, next.configAddress, next.designId, next.walletAddress]
+   );
+ }
+ 
+diff --git a/src/services/meteora/chain.test.ts b/src/services/meteora/chain.test.ts
+new file mode 100644
+index 0000000..835acb5
+--- /dev/null
++++ b/src/services/meteora/chain.test.ts
+@@ -0,0 +1,35 @@
++import { afterEach, describe, expect, it } from 'vitest';
++import { canRetry, getNetwork, isDeploymentAllowed, STALE_AFTER_MS } from './chain';
++import type { Deployment } from '@/domain/types';
++
++afterEach(() => {
++  delete process.env.NEXT_PUBLIC_SOLANA_NETWORK;
++  delete process.env.ENABLE_MAINNET_DEPLOY;
++});
++
++describe('network gate', () => {
++  it('defaults to devnet and blocks mainnet without an explicit opt-in', () => {
++    expect(getNetwork()).toBe('devnet');
++    expect(isDeploymentAllowed()).toBe(true);
++    process.env.NEXT_PUBLIC_SOLANA_NETWORK = 'mainnet-beta';
++    expect(isDeploymentAllowed()).toBe(false);
++    process.env.ENABLE_MAINNET_DEPLOY = 'true';
++    expect(isDeploymentAllowed()).toBe(true);
++  });
++});
++
++describe('canRetry', () => {
++  const now = Date.now();
++  const d = { status: 'submitted', updatedAt: new Date(now).toISOString() } as Deployment;
++
++  it('waits while a sent transaction could still land', () => {
++    expect(canRetry(d, now)).toBe(false);
++    expect(canRetry({ ...d, status: 'failed', errorMessage: 'block height exceeded' }, now)).toBe(false);
++    expect(canRetry(d, now + STALE_AFTER_MS + 1)).toBe(true);
++  });
++
++  it('allows an immediate retry after a wallet rejection, never after confirmation', () => {
++    expect(canRetry({ ...d, status: 'failed', errorMessage: 'User rejected the request.' }, now)).toBe(true);
++    expect(canRetry({ ...d, status: 'confirmed' }, now + STALE_AFTER_MS + 1)).toBe(false);
++  });
++});
+diff --git a/src/services/meteora/chain.ts b/src/services/meteora/chain.ts
+new file mode 100644
+index 0000000..16ab5ef
+--- /dev/null
++++ b/src/services/meteora/chain.ts
+@@ -0,0 +1,50 @@
++/**
++ * Server-side network settings, on-chain lookups and retry rules.
++ * Request bodies never choose the network or declare success.
++ */
++import type { Deployment, SolanaNetwork } from '@/domain/types';
++
++export function getNetwork(): SolanaNetwork {
++  return process.env.NEXT_PUBLIC_SOLANA_NETWORK === 'mainnet-beta' ? 'mainnet-beta' : 'devnet';
++}
++
++export function getRpcUrl(): string {
++  return getNetwork() === 'mainnet-beta'
++    ? (process.env.NEXT_PUBLIC_SOLANA_RPC_MAINNET ?? 'https://api.mainnet-beta.solana.com')
++    : (process.env.NEXT_PUBLIC_SOLANA_RPC_DEVNET ?? 'https://api.devnet.solana.com');
++}
++
++/** Mainnet transactions are built only when the operator opts in. */
++export function isDeploymentAllowed(): boolean {
++  return getNetwork() === 'devnet' || process.env.ENABLE_MAINNET_DEPLOY === 'true';
++}
++
++async function connect() {
++  const { Connection } = await import('@solana/web3.js');
++  return new Connection(getRpcUrl(), 'confirmed');
++}
++
++export async function accountExists(address: string): Promise<boolean> {
++  const { PublicKey } = await import('@solana/web3.js');
++  return (await (await connect()).getAccountInfo(new PublicKey(address))) !== null;
++}
++
++/** The pool this wallet created from a config, if any. Throws if the RPC cannot answer. */
++export async function findPool(configAddress: string, wallet: string): Promise<string | null> {
++  const { DynamicBondingCurveClient } = await import('@meteora-ag/dynamic-bonding-curve-sdk');
++  const client = DynamicBondingCurveClient.create(await connect(), 'confirmed');
++  const pools = await client.state.getPoolsByConfig(configAddress);
++  const mine = pools.find((p) => p.account.poolState.creator.toString() === wallet);
++  return mine ? mine.publicKey.toString() : null;
++}
++
++/** A blockhash lasts about 60–90 s; after this an unlanded transaction cannot execute. */
++export const STALE_AFTER_MS = 150_000;
++
++/** May a new transaction be offered? Call only after checking no pool exists. */
++export function canRetry(d: Deployment, now = Date.now()): boolean {
++  if (d.status === 'confirmed') return false;
++  if (d.status === 'not_started') return true;
++  if (d.status === 'failed' && /user rejected|rejected the request/i.test(d.errorMessage ?? '')) return true;
++  return now - Date.parse(d.updatedAt) > STALE_AFTER_MS;
++}
+-- 
+2.43.0
+
